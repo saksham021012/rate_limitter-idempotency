@@ -52,3 +52,40 @@ export function listSignals(userId, limit) {
   );
   return stmt.all(userId, limit);
 }
+
+// ✅ Concurrency-safe atomic idempotent insert with transaction
+export function insertSignalAtomic(userId, type, payload, idemKey, nowMs) {
+  maybeFail();
+  
+  // Wrap in transaction for atomicity
+  const transaction = db.transaction(() => {
+    const stmt = db.prepare(`
+      INSERT INTO signals (user_id, type, payload, idempotency_key, created_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(idempotency_key) DO NOTHING
+    `);
+
+    const info = stmt.run(userId, type, String(payload), idemKey || null, nowMs);
+
+    if (info.changes === 0 && idemKey) {
+      // Already exists, fetch the existing row
+      const existing = db.prepare(`
+        SELECT id, user_id as userId, type, payload, idempotency_key as idempotencyKey, created_at as createdAt
+        FROM signals
+        WHERE idempotency_key = ?
+      `).get(idemKey);
+      return existing;
+    }
+
+    return {
+      id: info.lastInsertRowid,
+      userId,
+      type,
+      payload: String(payload),
+      idempotencyKey: idemKey,
+      createdAt: nowMs
+    };
+  });
+
+  return transaction();
+}

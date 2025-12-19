@@ -1,18 +1,54 @@
-const RATE = Number(process.env.RATE_LIMIT_PER_MIN || 5);
-const WINDOW_MS = 60_000;
-const buckets = new Map();
+const RATE_LIMIT_PER_MIN = Number(process.env.RATE_LIMIT_PER_MIN || 5);
+const WINDOW_MS = 60 * 1000;
+const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 
-export function checkAndConsume(userId, nowMs = Date.now()) {
-  const wStart = nowMs - WINDOW_MS;
-  const ent = buckets.get(userId) || { ts: nowMs, cnt: 0 };
-  if (ent.ts < wStart) {
-    ent.ts = nowMs;
-    ent.cnt = 0;
+const counters = new Map();
+
+/**
+ * Check and consume rate limit for a user
+ * Synchronous - no mutex needed because JavaScript is single-threaded
+ * @param {string} userId - User identifier
+ * @param {number} now - Current timestamp in milliseconds
+ * @returns {{ok: boolean, remaining: number, resetMs: number}}
+ */
+export function checkAndConsume(userId, now) {
+  let state = counters.get(userId);
+
+  // Reset window if expired
+  if (!state || now >= state.resetAt) {
+    state = { count: 0, resetAt: now + WINDOW_MS };
+    counters.set(userId, state);
   }
-  ent.cnt += 1;
-  buckets.set(userId, ent);
-  const ok = ent.cnt <= RATE;
-  const resetMs = ent.ts + WINDOW_MS;
-  const remaining = Math.max(RATE - ent.cnt, 0);
-  return { ok, remaining, resetMs };
+
+  // Check if limit exceeded
+  if (state.count >= RATE_LIMIT_PER_MIN) {
+    return {
+      ok: false,
+      remaining: 0,
+      resetMs: state.resetAt - now
+    };
+  }
+
+  // Consume one request slot
+  state.count++;
+  return {
+    ok: true,
+    remaining: RATE_LIMIT_PER_MIN - state.count,
+    resetMs: state.resetAt - now
+  };
 }
+
+/**
+ * Cleanup expired entries to prevent memory leaks
+ */
+function cleanupOldEntries() {
+  const now = Date.now();
+  for (const [userId, state] of counters.entries()) {
+    if (now > state.resetAt + WINDOW_MS) {
+      counters.delete(userId);
+    }
+  }
+}
+
+// Run cleanup periodically
+setInterval(cleanupOldEntries, CLEANUP_INTERVAL_MS);
